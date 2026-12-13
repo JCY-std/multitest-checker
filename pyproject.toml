@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multitest-checker"
+version = "1.0.0"
+description = "Find stale reads or prove reset safety across independent C test cases"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "libclang==18.1.1",
+    "llvmlite==0.43.0",
+    "z3-solver==5.4.1.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+multitest = "multitest.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.black]
+line-length = 100

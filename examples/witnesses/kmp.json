@@ -1,0 +1,14 @@
+{
+  "inputs": [
+    {
+      "n": 2, "m": 2,
+      "text": {"default": 1, "values": {}},
+      "pattern": {"default": 1, "values": {}}
+    },
+    {
+      "n": 2, "m": 1,
+      "text": {"default": 1, "values": {}},
+      "pattern": {"default": 1, "values": {}}
+    }
+  ]
+}

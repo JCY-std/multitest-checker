@@ -1,0 +1,6 @@
+{
+  "inputs": [
+    {"n": 2, "w": {"default": 0, "values": {"1": 1}}},
+    {"n": 2, "w": {"default": 0, "values": {"1": 2}}}
+  ]
+}
