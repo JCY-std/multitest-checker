@@ -122,3 +122,89 @@ def test_complete_finite_inputs(setup, body, end):
         report = check(program, ranges, Options(strategy=strategy), "symbolic")
         assert not report["symbolic"]["stats"]["cutoffs"]
         assert report["status"] == ("BUG" if bug else "UNKNOWN")
+
+
+@pytest.mark.parametrize(
+    "reset,violations",
+    [
+        ("cnt[0] = 0; cnt[1] = 0;", 0),
+        ("cnt[0] = 0;", 9),
+        ("for(int j=0; j<2; ++j) cnt[j]=0;", 0),
+    ],
+)
+def test_pairs_exit_reset(reset, violations):
+    source = (EXAMPLES / "pairs.c").read_text(encoding="utf-8")
+    original = "cnt[0] = 0;\n    cnt[1] = 0;"
+    assert source.count(original) == 1
+    program = compile_source(source.replace(original, reset))
+    proof = analyze(program, parse_ranges(program, load_json(EXAMPLES / "pairs.json")))
+    assert proof["verified"] and proof["R"] == ["cnt[0]", "cnt[1]"]
+    inputs = [{"n": 2, "a": array(*xs)} for xs in product((0, 1), repeat=2)]
+    hits = 0
+    for pair in product(inputs, repeat=2):
+        result = replay(program, list(pair))
+        if result["violation"]:
+            hits += 1
+            assert result["violation"]["index"] == 1
+            assert "cnt[1]" in proof["overlap"] and proof["status"] != "SAFE"
+        else:
+            assert all(r["status"] == "returned" for r in result["rounds"])
+    assert hits == violations
+
+
+# Preserve the additions in the IR. Offset 0 hits individual cells, while
+# offset 20 exercises writes to different elements of a shared region.
+ARRAY_SETUP = ("", "a[{z}]=0;", "if(i>0)a[{x}]=1;")
+ARRAY_BODY = (
+    "a[{x}]+=1;",
+    "a[{z}]=a[{x}]+1;",
+    "a[{x}]=1; int old=a[{y}];",
+    "a[{x}]=1; int old=a[{x}];",
+)
+ARRAY_END = ("", "a[{z}]=0;", "a[{x}]=0;")
+
+
+def region_for(regions, cell):
+    """Project a concrete location using only the bounds in the public report."""
+    name, index = cell
+    matches = [
+        label
+        for label, region in regions.items()
+        if region["object"] == name
+        and (region["lo"] is None or region["lo"] <= index)
+        and (region["hi"] is None or index <= region["hi"])
+    ]
+    assert len(matches) == 1, (cell, matches)
+    return matches[0]
+
+
+@pytest.mark.parametrize("offset", [0, 20])
+@pytest.mark.parametrize("setup,body,end", list(product(ARRAY_SETUP, ARRAY_BODY, ARRAY_END)))
+def test_complete_array_inputs(offset, setup, body, end):
+    code = (setup + body + end).format(z=f"0+{offset}", x=f"i+{offset}", y=f"(2-i)+{offset}")
+    program = compile_source(f"int a[32]; void solve(int i){{{code}}}")
+    proof = analyze(program, {"i": (0, 2)})
+    assert proof["verified"], proof["reason"]
+    inputs = [{"i": i} for i in range(3)]
+    reads, dirty = [], []
+    for args in inputs:
+        memory = Memory()
+        cold = run(program, args, memory)
+        assert cold.status == "returned"
+        reads.append(cold.reads)
+        dirty.append(set(memory.values))
+        assert {region_for(proof["regions"], c) for c in cold.reads} <= set(proof["R"])
+        assert {region_for(proof["regions"], c) for c in memory.values} <= set(proof["D"])
+
+    # Compare concrete locations before projection. Distinct indices can map to
+    # one region, so a nonempty abstract intersection need not be a bug.
+    for i, j in product(range(len(inputs)), repeat=2):
+        evidence = replay(program, [inputs[i], inputs[j]])
+        overlap = dirty[i] & reads[j]
+        event = evidence["violation"]
+        assert bool(event) == bool(overlap)
+        if event:
+            assert (event["object"], event["index"]) in overlap
+            assert proof["status"] != "SAFE"
+        else:
+            assert all(r["status"] == "returned" for r in evidence["rounds"])

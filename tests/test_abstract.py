@@ -169,9 +169,10 @@ def test_no_proof_from_a_corrupt_postfixpoint_or_timeout(monkeypatch):
     assert not rejected["verified"] and rejected["status"] == "UNKNOWN"
 
 
-def test_persistent_arrays_inapplicable_even_when_unused():
-    out = analyze(compile_source("int a[1];void solve(void){}"), {})
-    assert not out["verified"] and out["status"] == "UNKNOWN"
+def test_unused_persistent_array_has_no_events():
+    out = check("int a[1];void solve(void){}")
+    assert out["status"] == "SAFE" and out["R"] == out["D"] == []
+    assert list(out["regions"]) == ["a[-inf..-1]", "a[0]", "a[1..inf]"]
 
 
 def test_integer_larger_than_python_decimal_string_default_limit():

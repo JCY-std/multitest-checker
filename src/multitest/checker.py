@@ -27,18 +27,23 @@ def check(
     safe = False
     if engine != "symbolic":
         from .abstract import analyze
+        from .abstract.certificate import consistent
 
         proof = analyze(program, ranges, options)
         result["abstract"] = proof
         safe = proof["status"] == "SAFE"
-        if safe and (not proof["verified"] or program.arrays or set(proof["R"]) & set(proof["D"])):
-            return finish("INTERNAL_ERROR", "上近似给出的安全结论与证明条件冲突")
+        if (safe or proof["verified"]) and not consistent(program, proof):
+            return finish("INTERNAL_ERROR", "上近似结论与分区或证明条件冲突")
         if engine == "abstract" or (safe and engine == "auto"):
             return finish(proof["status"], proof["reason"])
 
     from .symbolic import search
 
-    preferred = frozenset(result.get("abstract", {}).get("overlap", ()))
+    abstract = result.get("abstract", {})
+    regions = abstract.get("regions", {})
+    preferred = frozenset(
+        regions[key]["object"] if key in regions else key for key in abstract.get("overlap", ())
+    )
     symbolic = search(program, ranges, options, preferred)
     inputs = symbolic.pop("inputs")
     query = symbolic.pop("query", None)

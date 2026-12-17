@@ -1,4 +1,4 @@
-"""Checked upper approximation of stale reads for scalar persistent storage."""
+"""Checked upper approximation for persistent scalars and array regions."""
 
 from .solver import analyze
 

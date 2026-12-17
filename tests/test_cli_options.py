@@ -52,6 +52,26 @@ def test_ranges_override_sidecar_and_support_arrays(tmp_path, capsys):
     assert result["violation"]["value"] == 2
 
 
+def test_array_proof_and_suspect_read_location(tmp_path, capsys):
+    src = tmp_path / "table.c"
+    src.write_text("int a[4];\nint solve(int i){int old=a[0];a[i]=1;return old;}", encoding="utf8")
+    bounds = write_json(src.with_suffix(".json"), {"i": [1, 3]})
+    result = report(capsys, src, code=0)
+    proof = result["abstract"]
+    assert "symbolic" not in result
+    assert proof["R"] == ["a[0]"] and proof["D"] == ["a[1]", "a[2]", "a[3]"]
+    assert proof["regions"]["a[-inf..-1]"] == {"object": "a", "lo": None, "hi": -1}
+    assert proof["regions"]["a[4..inf]"] == {"object": "a", "lo": 4, "hi": None}
+    assert set(proof["returns"][0]["globals"]) == set(proof["regions"])
+
+    write_json(bounds, {"i": [0, 3]})
+    settings = write_json(tmp_path / "abstract.json", {"engine": "abstract"})
+    assert main([str(src), "--config", str(settings)]) == 2
+    assert f"可能在写前读取 a[0]  {src}:2:" in capsys.readouterr().out
+    bug = report(capsys, src)
+    assert bug["violation"]["object"] == "a" and bug["violation"]["index"] == 0
+
+
 def test_no_parameters_need_no_ranges_file(tmp_path, capsys):
     src = tmp_path / "empty.c"
     src.write_text("int g; int solve(void){g++; return g;}", encoding="utf-8")

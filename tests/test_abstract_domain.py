@@ -2,6 +2,9 @@ from itertools import combinations_with_replacement, product
 from math import inf
 import operator
 
+import pytest
+
+from multitest.abstract.arrays import MAX_CUTS, Layout, Region, build_layout
 from multitest.abstract.domain import (
     EMPTY,
     ONE,
@@ -10,11 +13,14 @@ from multitest.abstract.domain import (
     Cell,
     Interval,
     State,
+    Unverified,
     compare,
     constrain,
     inverse_product,
     point,
 )
+from multitest.frontend import compile_source
+from multitest.numbers import MAX_BITS
 
 
 def small_intervals():
@@ -85,3 +91,60 @@ def test_widen_narrow_and_unwritten_lattice():
     state = State({}, {"x": ONE})
     assert state.below(State({}, {}))
     assert not State({}, {}).below(state)
+
+
+def test_partition_budget_and_unbounded_tails():
+    writes = "".join(f"a[{k}]=1;" for k in range(200, 100, -2))
+    program = compile_source("int a[100000];void solve(void){a[-7]=1;" + writes + "}")
+    layout = build_layout(program, {}, lambda: None)
+    (base,) = program.globals
+    regions = layout.partitions[base]
+    assert layout.valid(program) and len(regions) <= MAX_CUTS + 1
+    assert layout.targets(base, EMPTY) == ()
+    assert layout.targets(base, TOP) == regions
+    assert regions[0].lo == -inf and regions[-1].hi == inf
+    assert all(x.hi + 1 == y.lo for x, y in zip(regions, regions[1:]))
+    for index in (-7, 0, 15, 102):
+        assert layout.targets(base, point(index)) == (Region(base, index, index),)
+    # Cuts are chosen in numeric order, not in instruction order.
+    assert layout.targets(base, point(200)) == (regions[-1],)
+    assert layout.targets(base, point(-(10**100))) == (regions[0],)
+
+
+def test_optional_cut_overflow_does_not_discard_an_index():
+    program = compile_source("int a[1];int solve(int i){return a[i];}")
+    (base,) = program.globals
+    limit = (1 << MAX_BITS) - 1
+    for i in (limit, -limit):
+        layout = build_layout(program, {"i": (i, i)}, lambda: None)
+        assert layout.valid(program)
+        (region,) = layout.targets(base, point(i))
+        assert region.lo < i < region.hi
+
+
+def test_region_lattice_and_mismatched_keys():
+    (base,) = compile_source("int a[1];void solve(void){}").globals
+    region = Region(base, 0, 0)
+    cold = State({region: Cell()}, {})
+    written = State({region: Cell(False, ONE)}, {})
+    joined = cold.combine(written, Interval.join)
+    assert cold.below(joined) and written.below(joined)
+    assert joined.memory[region] == Cell().weak_store(ONE) == Cell(True, ONE)
+    assert Cell(False, ONE).weak_store(ZERO) == Cell(False, Interval(0, 1))
+    assert not State({}, {}).below(cold)
+    with pytest.raises(Unverified):
+        cold.combine(State({}, {}), Interval.join)
+
+
+@pytest.mark.parametrize("fault", ["gap", "overlap", "no_tail", "wrong_base"])
+def test_layout_rejects_incomplete_or_overlapping_partitions(fault):
+    program = compile_source("int a[1];int g;void solve(void){}")
+    base, other = program.globals
+    middle = {
+        "gap": (),
+        "overlap": (Region(base, 0, 1),),
+        "no_tail": (Region(base, 0, 0),),
+        "wrong_base": (Region(other, 0, 0),),
+    }[fault]
+    regions = (Region(base, -inf, -1), *middle, Region(base, 1, inf))
+    assert not Layout({base: regions[1:] if fault == "no_tail" else regions}).valid(program)

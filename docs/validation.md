@@ -9,7 +9,8 @@
 | 四个核心样例及其单行修复/破坏变体与原生 C 参考返回值的一致性 | `python -m pytest -q tests/test_differential.py::test_original_and_mutant_match_native_reference` |
 | 三个数组错误样例在手写见证下的残留对象、下标、旧值与返回值对比 | `python -m pytest -q tests/test_cli.py::test_handwritten_replay` |
 | 最大子段和（Kadane）的循环不变式、无条件/条件出口清零证明与漏清零反例 | `python -m pytest -q tests/test_abstract.py::test_kadane_nonempty_disjoint_and_conditional_reset` |
-| 修复后数组程序的小空间两轮穷举，以及 36 个标量程序的三引擎差分验证 | `python -m pytest -q tests/test_differential.py` |
+| 36 个标量程序与 72 个数组程序的全空间差分验证，以及修复版数组程序的有限穷举 | `python -m pytest -q tests/test_differential.py` |
+| 持久数组固定分区、强弱更新、过程间读写、发散路径与分区证明复核 | `python -m pytest -q tests/test_abstract_domain.py tests/test_abstract_arrays.py` |
 
 <a id="evidence"></a>
 
@@ -61,18 +62,28 @@ $$
 R = \widehat{R} = \{\texttt{cur}\}, \qquad D = \widehat{D} = \{\texttt{best}\}.
 $$
 
+### 4. 核对持久数组计数桶的安全证明
+
+运行 `multitest examples/pairs.c --json proof.json` 与 `multitest examples/even_sum.c --json even.json` 可核对两类典型持久数组证明：
+
+- **[相等元素对计数 `pairs.c`](../examples/pairs.c)**（返回前逐项清零）：循环内先读后写使得 $\widehat{R} = \{\texttt{cnt}[0], \texttt{cnt}[1]\}$，返回前通过两次单点强更新将两个桶清回 `0`，故出口 $\widehat{D} = \{\texttt{ans}\}$，二者不相交；
+- **[偶数和子数组计数 `even_sum.c`](../examples/even_sum.c)**（入口逐项初始化）：循环前已完成 `cnt[0]` 与 `cnt[1]` 的强更新写入，故 $\widehat{R} = \varnothing$、$\widehat{D} = \{\texttt{cnt}[0], \texttt{cnt}[1]\}$，同样互不相交。
+
+两份报告各自对全图 7 条方程依赖边通过了包含复核；若删去任一程序中的 `cnt[1] = 0;`，默认模式均能立即定位并重放 `cnt[1]` 上的跨轮违规读（循环清零变体的精度对照见[持久数组实例与精度](arrays.md#examples)）。
+
 <a id="delivery"></a>
 
 ## 自动验收与测试覆盖体系
 
 ### 1. 小输入空间上的跨引擎差分测试与穷举检验
 
-[test_differential.py](../tests/test_differential.py) 分别针对标量程序与修复后的数组程序实施全空间穷举检验：
+[test_differential.py](../tests/test_differential.py) 覆盖以下三组有限输入空间上的完整核对：
 
 - **36 个组合标量程序的三方对照（`test_complete_finite_inputs`）**：将 3 种入口初始化、4 种计算主体（含分支与循环）和 3 种出口清零方式做笛卡尔积，自动生成 36 个必终止的标量程序，并在输入空间 $n \in \{-1, 0, 1, 2\}$ 上按三步交叉核验：
   1. 用具体解释器对 4 个输入逐一做冷启动运行，汇总出精确集合 $R$ 与 $D$，验证抽象解释器的解通过后不动点复核且严格满足 $R \subseteq \widehat{R}$、$D \subseteq \widehat{D}$；
   2. 对每个程序穷举全部 $4 \times 4 = 16$ 个有序两轮输入对（总计 **576 对**具体两轮运行），直接核验“至少存在一对输入触发违规读”与“$R \cap D \ne \varnothing$”逐程序等价，且只要存在违规读，抽象解释绝不返回 `SAFE`；
   3. 分别以 `strategy="paired"` 和 `strategy="direct"` 单独运行符号执行，断言在这批小规模程序上零截断，且凡有违规读的程序两种策略均能找出可通过重放确认的 `BUG`（无错程序则由纯符号引擎如实返回 `UNKNOWN`）。
+- **72 个组合数组程序的分区差分（`test_complete_array_inputs`）**：将 36 种数组读写与清零模式分别实例化在偏移 `0`（命中单点分区）与偏移 `20`（共享同一个多元素无界尾段 `a[16..inf]`）上，并在 $i \in \{0, 1, 2\}$ 上穷举全部 216 次单轮冷启动与 648 对连续两轮调用。测试仅根据公开报告 `regions` 中的闭区间端点将具体读写位置独立投影到对应分区，验证 $\pi(R) \subseteq \widehat{R}$ 与 $\pi(D) \subseteq \widehat{D}$ 全部成立：30 个存在真实违规读的程序均返回 `UNKNOWN`（零漏报），其余 42 个安全程序中有 4 个证得 `SAFE`（生成规则与精度分析见[数组分区实例与实验](arrays.md#examples)）。
 - **修复后数组程序的 1,636 对输入穷举（`test_exhaustive_fixed_arrays`）**：对补上单行修复后的三个数组程序，在小规模输入空间上枚举所有有序两轮输入对，确认每对输入下两轮均正常返回且不发生任何违规读：
 
 | 修复后的程序 | 单轮输入空间构造 | 穷举的有序两轮输入对数量 |
@@ -81,7 +92,7 @@ $$
 | 朴素 Dijkstra（补 `dis[i] = 0;`） | $n \in \{1, 2\}$，邻接矩阵元素取 `0` 或 `1`（单轮共 $2^1 + 2^4 = 18$ 种） | $18^2 = 324$ |
 | 并查集（改 `fa[i] = i;`） | $n \in \{2, 3\}$，`link` 取 `0` 或 `1`（单轮共 4 种） | $4^2 = 16$ |
 
-上述 1,636 对穷举仅检验所列有限输入子集（含持久数组的程序本身不签发任意轮 `SAFE` 证明）。同时需要清醒看到：三个解释器共享前端，后不动点复核器与抽象求解器也共享底层局部转换函数，差分测试擅长捕捉不同引擎之间的分歧，却无法单独排除共享组件中的共模缺陷。因此一般情形的正确性既依赖[两轮归约定理证明](semantics.md#reduction)与[抽象解释可靠性论证](abstract.md#certificate)，也依赖下面分模块的独立单元测试。
+上述 1,636 对穷举仅覆盖表中列出的小规模输入空间；由于这三个单行修复版依赖按运行期长度的循环初始化或匹配游标回退，固定分区抽象对它们仍保守给出 `UNKNOWN`。同时需要注意，具体执行器与抽象解释器共享同一套编译前端，而后不动点复核器与不动点求解器也共用局部指令转换函数，因此跨引擎差分一致本身并不能替代对共享组件的检验——任意规模下的可靠性仍由[两轮归约定理证明](semantics.md#reduction)、[分区投影可靠性论证](arrays.md#evidence)以及下表的分模块单元测试共同保障。
 
 ### 2. 分层单元测试定位表
 
@@ -89,6 +100,7 @@ $$
 |---|---|
 | [**前端解析与 IR 校验**](../tests/test_frontend.py) | 核对词法拦截、中文 UTF-8 偏移与块内同名 `static` 隔离、左值单次求值、不折叠溢出常量、短路分支 CFG、循环 `break`/`continue` 目标以及无递归基例时的无返回识别；对 50 余种越界语法逐一验证均带精确 `行:列` 报错；人为篡改源位置、添加 `nsw` 标志或改成非零全局初值时断言 `verify` 立即拒绝。 |
 | [**抽象域代数性质**](../tests/test_abstract_domain.py) | 穷举端点在 $[-3, 3]$ 内的全部 28 个非空整数区间（784 对组合）及其具体整数元素，逐一验证加、减、乘、除、模、六种比较、乘法反向区间收缩以及阈值加宽/变窄的偏序包含关系；专项测试 $\pm\infty$ 端点（如 `0 * ±∞ == 0`）、500 位十进制大整数与 `(U, J)` 格操作。 |
+| [**持久数组固定分区**](../tests/test_abstract_arrays.py) | 核验动态区间分段、单点强更新与多格/多元素弱更新、分支下标收紧与防反向污染、同名块内 `static` 数组与只读形参隔离、跨函数与递归数组写入、发散路径读取与根出口收集；通过故障注入删格、破坏尾段或篡改标签，验证复核器与调度器拒绝不完整证据并正确向符号搜索传递基对象名。 |
 | [**过程间抽象解释与回退**](../tests/test_abstract.py) | 验证 `g++`、`g++; g=0;`、`g=0; g++;` 三种经典模式对 $\widehat{R}, \widehat{D}$ 的区分；测试多前驱合流、自环无循环元数据时的变窄、互递归栈帧隔离与出口摘要唤醒续点；通过故障注入验证变窄超时安全回退到 $X^+$、损坏的后不动点或位宽预算耗尽绝不能签发 `SAFE`。 |
 | [**SSA 并行 `phi` 与相关性损失**](../tests/test_abstract.py) | 构造回边上两个 `phi` 互换寄存器的原生 IR 测试并行快照读取；验证死变量读取 `int unused = g;` 不丢失、写后分支反推不污染新内存；验证同一条件分两次 `if (n > 0)` 判断时保守返回 `UNKNOWN` 而非误判。 |
 | [**有界符号执行双策略**](../tests/test_symbolic.py) | 对 `paired` 与 `direct` 参数化运行同一套用例：测试同路径异命名空间自配对、不同表达式指向同一下标、末次写零覆盖、负下标与越过 32 位上限的大下标、嵌套输入数组一致性、动态内层循环独立计数，以及被截断路径或 Z3 返回 `unknown` 时绝不伪造出口或未证实反例。 |
@@ -105,7 +117,8 @@ $$
 |---|---|
 | [cli.py](../src/multitest/cli.py)、[settings.py](../src/multitest/settings.py)、[inputs.py](../src/multitest/inputs.py)、[numbers.py](../src/multitest/numbers.py) | 命令行参数解析、配置与范围 JSON 严格校验、输入输出路径冲突保护、SHA-256 指纹计算以及 65,536 位大整数预算控制。 |
 | [frontend/](../src/multitest/frontend/)（`validate.py`、`lower.py`、`verify.py`） | `validate.py` 基于 `libclang` 校验受限 C11 AST；`lower.py` 生成未优化的显式访存 LLVM IR 与源码坐标；`verify.py` 执行 LLVM 模块校验与项目语义白名单核查。 |
-| [checker.py](../src/multitest/checker.py) | 顶层编排器：在 `auto` 模式下优先调用抽象解释证安全，未证出或含持久数组时将可疑重叠集传给符号执行，并强制用具体重放核验所有候选反例（`both` 模式交叉核对两引擎）。 |
+| [checker.py](../src/multitest/checker.py) | 顶层编排器：默认优先运行抽象解释并二次核验分区与判交证据的一致性；未证出时将重叠分区的基对象名传给符号执行作为优先级提示，对求得的候选反例执行连续具体重放确认（`both` 模式交叉核对双引擎结论）。 |
+| [abstract/arrays.py](../src/multitest/abstract/arrays.py) | 扫描常量下标与参数范围端点生成确定性切点，构建完整覆盖整数轴 $\mathbb{Z}$ 的固定数组分区，独立校验布局合法性并按下标区间检索相交候选分区。 |
 | [abstract/](../src/multitest/abstract/)（`domain.py`、`transfer.py`、`equations.py`、`solver.py`、`certificate.py`） | `domain.py` 定义区间与 $(U, J)$ 乘积格；`transfer.py` 实现局部指令转换、并行 `phi` 与正反向条件压缩；`equations.py` 展开 $k$-调用串过程间依赖图并识别加宽点；`solver.py` 运行工作列表上升加宽与下降变窄；`certificate.py` 独立复核后不动点并收集 $\widehat{R}, \widehat{D}$。 |
 | [symbolic/](../src/multitest/symbolic/)（`state.py`、`executor.py`、`match.py`、`model.py`） | `state.py` 维护不可变路径状态；`executor.py` 按 BFS 推进精确指令级符号执行；`match.py` 管理增量 Z3 作用域、冷启动事件配对与优先级轮转；`model.py` 管理双轮符号命名空间并从无限 SMT 数组投影提取有限具体输入。 |
 | [concrete.py](../src/multitest/concrete.py)、[simplify.py](../src/multitest/simplify.py)、[report.py](../src/multitest/report.py) | `concrete.py` 在稀疏持久内存上连续重放两轮输入，追踪首轮末次写与次轮首次违规读并对比冷启动返回值；`simplify.py` 在保持首错位置不变的前提下化简输入；`report.py` 渲染面向源码定位的终端摘要。 |
@@ -121,5 +134,6 @@ $$
 | [语言基础与 CFG](https://xiongyingfei.github.io/SA_new/2026/slides/slides02_basics.pdf)、[SSA 与稀疏分析](https://xiongyingfei.github.io/SA_new/2026/slides/slides11_sparse_analysis.pdf) | [前端与 IR](ir.md#cfg) 将可变对象保留为显式 `load`/`store`，对表达式采用 SSA 表示，并在前驱边快照上并行求值 [`phi` 节点输入](ir.md#ssa)。 |
 | [数据流分析实例](https://xiongyingfei.github.io/SA_new/2026/slides/slides03_dataflow_analysis_I.pdf)、[数据流框架与条件压缩](https://xiongyingfei.github.io/SA_new/2026/slides/slides04_dataflow_analysis_II.pdf)、[抽象解释理论](https://xiongyingfei.github.io/SA_new/2026/slides/slides06_dataflow_analysis_IV.pdf) | 设计 $(U_g, J_g)$ 乘积[抽象域](abstract.md#abstract)精确区分“本轮未写”与“已显式写零”；在每条分支边上执行多轮正反向[条件区间压缩](abstract.md#filter)。 |
 | [加宽与变窄](https://xiongyingfei.github.io/SA_new/2026/slides/slides05_dataflow_analysis_III.pdf)、[过程间分析基础](https://xiongyingfei.github.io/SA_new/2026/slides/slides07_interprocedural_analysis_basics.pdf)、[函数摘要与过程间优化](https://xiongyingfei.github.io/SA_new/2026/slides/slides08_interprocedural_analysis_optimization.pdf) | [过程间方程](abstract.md#calls)结合 $k$-调用串上下文克隆与正常返回摘要；[基于工作列表的阈值加宽与变窄迭代](abstract.md#worklist)保证循环与互递归上的有限步收敛与区间精度恢复。 |
+| [过程内指针分析，第 31–32 页](https://xiongyingfei.github.io/SA_new/2026/slides/slides09_pointer_analysis.pdf#page=31) | [持久数组固定分区](arrays.md#layout)结合有限元素展开与无界区间摘要，在[数组写入转换](arrays.md#transfer)中严格区分“下标与分区同为单点”的强更新与多格/多元素弱更新。 |
 | [SMT 求解理论](https://xiongyingfei.github.io/SA_new/2026/slides/slides13_SMT.pdf)、[符号执行](https://xiongyingfei.github.io/SA_new/2026/slides/slides14_symbolic_execution.pdf) | [符号执行器](symbolic.md#symbolic)利用 Z3 整数与数组理论判定路径可行性及符号下标别名，结合两轮归约定理实现[冷启动事件配对](symbolic.md#paired)，并通过[连续具体重放](symbolic.md#replay)消除误报。 |
 | [关系型抽象域](https://xiongyingfei.github.io/SA_new/2026/slides/slides16_relational_abstraction.pdf) | 在 [test_abstract.py](../tests/test_abstract.py) 的路径相关性测试与报告第 5 节中分析非关系型区间域在两次相同条件判断合流时的精度边界，并指明面向持久数组前缀清零的关系型分段抽象扩展方向。 |

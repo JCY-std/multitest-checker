@@ -43,7 +43,7 @@ def render(report: dict) -> str:
             # cannot produce concrete inputs. Do not label these reads as bugs.
             pending = set(proof["overlap"])
             for read in proof["reads"]:
-                name = read["object"]
+                name = read.get("region", read["object"])
                 if read["U"] and read["location"] and name in pending:
                     lines.append(
                         f"  可能在写前读取 {name}  {report['source']}:{_where(read['location'])}"

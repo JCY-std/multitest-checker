@@ -5,9 +5,11 @@ from llvmlite import ir
 from .domain import (
     BOOL,
     COMPLEMENT,
+    EMPTY,
     Cell,
     Interval,
     State,
+    Unverified,
     compare,
     constrain,
     inverse_product,
@@ -45,13 +47,48 @@ def _eval(inst, state, ranges):
     raise ValueError(f"Unknown operation or non-literal divisor: {inst}")
 
 
-def execute(body, incoming, ranges, observe=None):
+def _array_access(inst, state, layout, observe):
+    ptr = inst.operands[-1]
+    # Use the already evaluated SSA operand, even across basic block boundaries.
+    index = state.get(ptr.operands[-1])
+    targets = layout.targets(ptr.operands[0], index)
+    if index.empty or not targets:
+        raise Unverified("持久数组下标未命中任何分区")
+    if inst.opname == "load":
+        value = EMPTY
+        for region in targets:
+            cell = state.memory[region]
+            if observe:
+                observe(inst, region, cell, index)
+            value = value.join(cell.value)
+        state.put(inst, value)
+    else:
+        value = state.get(inst.operands[0])
+        for region in targets:
+            # One target region may still represent many distinct elements.
+            if index.lo == index.hi == region.lo == region.hi:
+                cell = Cell(False, value)
+            else:
+                cell = state.memory[region].weak_store(value)
+            state.memory[region] = cell
+            if observe:
+                observe(inst, region, cell, index)
+
+
+def execute(body, incoming, ranges, layout, observe=None):
     """Interpret a straight-line segment, excluding its phis and final edge."""
     state = incoming.copy()
     for inst in body:
         op = inst.opname
         if op in ("alloca", "getelementptr"):
             continue  # Addresses are represented by their unique instructions.
+        if op in ("load", "store"):
+            ptr = inst.operands[-1]
+            if isinstance(ptr, ir.instructions.GEPInstr) and isinstance(
+                ptr.operands[0], ir.GlobalVariable
+            ):
+                _array_access(inst, state, layout, observe)
+                continue
         if op == "store":
             value, ptr = inst.operands
             written = state.get(value)

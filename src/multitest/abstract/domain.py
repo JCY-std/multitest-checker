@@ -12,9 +12,14 @@ from typing import NamedTuple
 from llvmlite import ir
 
 from ..numbers import checked, decimal
+from .arrays import Region
 
 
 Bound = int | float
+
+
+class Unverified(Exception):
+    """A proposed invariant or its memory layout failed a proof obligation."""
 
 
 def _plus(a: Bound, b: Bound) -> Bound:
@@ -197,6 +202,9 @@ class Cell(NamedTuple):
     def restrict(self, limit):
         return Cell(self.unwritten and limit.contains(0), self.written.meet(limit))
 
+    def weak_store(self, value):
+        return Cell(self.unwritten, self.written.join(value))
+
 
 @dataclass
 class State:
@@ -206,7 +214,7 @@ class State:
     private copies, so previous solutions remain available for verification.
     """
 
-    memory: dict[ir.GlobalVariable, Cell]
+    memory: dict[ir.GlobalVariable | Region, Cell]
     frame: dict
 
     def copy(self):
@@ -224,7 +232,7 @@ class State:
             self.frame[key] = value
 
     def below(self, other):
-        if other is None:
+        if other is None or self.memory.keys() != other.memory.keys():
             return False
         for g, x in self.memory.items():
             y = other.memory[g]
@@ -233,6 +241,8 @@ class State:
         return all(self.get(k).below(v) for k, v in other.frame.items())
 
     def combine(self, other, merge, *, descending=False):
+        if self.memory.keys() != other.memory.keys():
+            raise Unverified("合流状态的持久位置不一致")
         memory = {}
         for g, x in self.memory.items():
             y = other.memory[g]

@@ -5,8 +5,8 @@ from collections import Counter
 from time import perf_counter
 
 from ..spec import Options, Program, Ranges
-from .certificate import Unverified, collect, verify
-from .domain import join
+from .certificate import collect, verify
+from .domain import Unverified, join
 from .equations import Equations
 
 
@@ -134,9 +134,7 @@ def analyze(program: Program, ranges: Ranges, options: Options = Options()) -> d
             "checks": [],
         }
 
-    if program.arrays:
-        result = unknown("持久数组不适用标量上近似")
-    elif options.context_depth not in (0, 1, 2) or options.filter_rounds < 0:
+    if options.context_depth not in (0, 1, 2) or options.filter_rounds < 0:
         result = unknown("上下文深度应为 0、1 或 2，条件过滤轮数应非负")
     else:
         try:

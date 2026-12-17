@@ -7,7 +7,8 @@ from math import inf
 from llvmlite import ir
 
 from . import transfer
-from .domain import Cell, Interval, State, join
+from .arrays import build_layout
+from .domain import Cell, Interval, State, Unverified, join
 
 
 @dataclass(frozen=True)
@@ -75,8 +76,11 @@ class Equations:
     def __init__(self, program, ranges, options, check_time):
         self.program, self.ranges, self.options = program, ranges, options
         self.root = Point(program.solve, (), program.solve.entry_basic_block)
+        self.layout = build_layout(program, ranges, check_time)
+        if not self.layout.valid(program):
+            raise Unverified("持久数组分区未完整覆盖整数下标")
         self.seed = State(
-            {g: Cell() for g in program.globals},
+            {key: Cell() for key in self.layout.locations(program)},
             {
                 a: Interval(*ranges[a.name])
                 for a in program.solve.args
@@ -171,7 +175,7 @@ class Equations:
         if solution[source] is None or (edge.summary and solution[edge.summary] is None):
             return None
         body, last = self.segments[source]
-        state = transfer.execute(body, solution[source], self.ranges)
+        state = transfer.execute(body, solution[source], self.ranges, self.layout)
         if edge.kind == "call":
             return transfer.call_input(state, last)
         if edge.kind == "resume":
