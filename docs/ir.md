@@ -1,68 +1,64 @@
-# 从 Clang AST 到共享的未优化 LLVM IR
+# 前端与共享 LLVM IR 约定
 
-[技术文档目录](README.md) · [快速上手](../README.md) · [C 语言子集](semantics.md#language) · [控制流与返回检查](#cfg) · [SSA 生命周期](#ssa)
+抽象解释、符号执行与具体重放三个引擎不直接解释 C 源码，而是共用一份由 `llvmlite` 生成并经过校验的**未优化 LLVM IR**。本文档说明前端从 C11 AST 翻译到 IR 的精确规则，以及三个引擎共同依赖的 17 条指令契约。
 
-<a id="ir"></a>
+## 1. 为什么采用未优化的自定义 LLVM IR
 
-## 工具链选型与语义边界
+相比直接调用 `clang -O0/-O2 -S -emit-llvm` 或直接解释 Clang AST，从校验后的 Clang AST 自行降级（[frontend/lower.py](../src/multitest/frontend/lower.py)）有两个直接好处：
 
-| 核心组件 | 采用版本与配置 | 在本项目中的职责 |
-|---|---|---|
-| **Python** | CPython 3.11 或 3.12（基准实验为 3.12.7），测试采用 `pytest` | 任意精度整数运算、工作列表不动点求解、三套解释器、命令行与测试套件 |
-| [**libclang 18.1.1**](https://pypi.org/project/libclang/18.1.1/) | `clang.cindex`，编译参数 `-std=c11 -ffreestanding -nostdinc -pedantic-errors` | C11 语法分析、类型检查、声明绑定与源码坐标提取（仅安装自带动态库的 `libclang`，避免与同名空间的 `clang` 包冲突） |
-| [**llvmlite 0.43.0**](https://llvmlite.readthedocs.io/en/v0.43.0/user-guide/ir/ir-builder.html) | `llvmlite.ir` 构建指令，`llvmlite.binding`（内置 LLVM 14.0.6）负责校验 | 生成带类型的结构化 LLVM IR 模块、验证 SSA 与类型合法性、保留对象级访存与 CFG |
-| [**z3-solver 5.4.1.0**](https://pypi.org/project/z3-solver/5.4.1.0/) | Z3Py，`Int`、`Bool`、`Array` 理论 | 符号路径可行性剪枝、跨轮同位置非零残留约束求解与具体模型提取 |
+1. **完整保留源级读取**：优化 Pass（例如死代码消除、全局值编号、冗余加载消除）可能把诸如 `int old = g;` 或未使用的数组读取直接消掉，从而掩盖真实的多测清空违规读。自行降级不做任何优化，确保源码里的每一次读写都准确对应一条 `load` / `store`。
+2. **指令集极小且语义统一**：直接用 `clang` 生成的 IR 会随 LLVM 版本、目标三元组和 ABI 变化而带入 `nsw`、`inbounds`、类型扩展、平台属性等细节。本项目的降级器把整个语言子集规约到固定的 **17 种 LLVM 指令**，并由 [frontend/verify.py](../src/multitest/frontend/verify.py) 做强制校验，使三个后端对每条指令的语义保持完全一致。
 
-[编译前端入口](../src/multitest/frontend/__init__.py)的工作流程分为三步：首先通过 [libclang](https://clang.llvm.org/docs/LibClang.html) 解析源文件，拿到完成类型检查和声明消解的抽象语法树（AST）；接着按白名单规则显式生成 `llvmlite.ir` 指令；最后通过 [LLVM 原生模块校验](https://llvmlite.readthedocs.io/en/v0.43.0/user-guide/binding/modules.html) 与项目自定义校验器。校验通过后，[抽象解释器](abstract.md#abstract)、[符号执行器](symbolic.md#symbolic)和[具体重放解释器](../src/multitest/concrete.py)直接读取内存中同一份 `llvmlite.ir` 对象——`libclang`（18.1）与 `llvmlite`（14.0）之间只传递 Python 规范化 AST，不跨版本传递 LLVM 位码，因此无需系统另装 `clang` 可执行文件，也不接受外部手写的 `.ll` 文件输入。
+可以使用 `--dump-ir` 导出任意程序的校验后 IR：
 
-**为什么不直接用 `clang -O0 -emit-llvm`？**
+```sh
+multitest examples/kmp.c --dump-ir kmp.ll
+```
 
-判断多测清空错误的前提，是**忠实保留源程序中的每一次持久变量读取**。常规编译器前端即便在 `-O0` 下，也没有义务按源码求值顺序一比一保留所有算术节点与未使用的读取——一旦常量折叠或简单简化把某个读取优化掉，事后在 IR 上做任何静态分析都无法恢复已消失的违规读。此外，原生 [LLVM 整数算术](https://releases.llvm.org/14.0.0/docs/LangRef.html#add-instruction) 与 [GEP 指针寻址](https://releases.llvm.org/14.0.0/docs/LangRef.html#getelementptr-instruction) 建立在固定位宽二进制补码、内存对象边界以及 `nsw` / `inbounds` 未定义行为之上。因此，本项目只把 LLVM IR 用作**带类型的指令流与控制流图载体**，所有指令均由项目自身的解释器按照[约定的 C 子集与数学整数语义](semantics.md#language)求值；分析全程不调用 LLVM 优化 Pass、不启用 JIT 原生执行，也不用固定位宽位向量（BitVector）来替代数学整数安全证明。
+## 2. AST 到 LLVM IR 的翻译规则
 
-<a id="lowering"></a>
+### 内存对象与变量
 
-## 从声明绑定到指令生成
+- **全局与静态持久对象**：文件级全局变量保留原名；函数内 `static` 标量或数组提升为 LLVM `GlobalVariable`，按 `<函数名>.<变量名>.<行>.<列>` 命名以避免同名冲突。类型均为 `i32` 或 `[N x i32]`，初始化器统一为 `zeroinitializer`。
+- **自动局部变量与标量形参**：全部在函数入口基本块 `entry` 开头通过无参 `alloca i32` 分配独立栈槽（命名为 `<变量名>.addr`）。标量形参在 `entry` 块依次 `store` 到对应栈槽；局部声明的初始化表达式在声明语句执行到时求值并 `store`。
+- **只读输入数组形参**：仅出现在 `solve` 参数表中，类型为 `i32*`，不分配 `alloca`，直接作为指针操作数用于 `getelementptr`。
 
-在交给 Clang 解析前，[源程序校验器](../src/multitest/frontend/validate.py)会先做一轮词法扫描，直接拦截 `#` 预处理指令、反斜杠续行符、三字符序列（trigraph）以及字符/字符串字面量，防止 `#include` 读取宿主机外部文件。随后校验器检查 Clang 诊断信息与宏展开记录，并结合原始 Token 流与 AST 节点精确核对函数原型、数组形参与运算符——只剥离圆括号、左值到右值转换与合法数组退化这几类已知包装节点，完整保留算术表达式树。由于 Clang 的源码偏移量和列号均按 UTF-8 字节计算，校验器同样在 UTF-8 字节序列上二分定位并切片提取表达式原文，确保源文件中出现中文注释或中文标识符时，后续指令的源码片段与行列坐标绝不错位。
+### 数组寻址与赋值
 
-[IR 生成器](../src/multitest/frontend/lower.py)以被引用声明在源文件中的字节偏移量作为变量的唯一标识：
+- **数组寻址**：持久数组 `a[e]` 降级为 `getelementptr [N x i32], [N x i32]* @a, i32 0, i32 %idx`；输入数组 `a[e]` 降级为 `getelementptr i32, i32* %a, i32 %idx`。两条指令均**不带 `inbounds` 标志**，与数学整数全函数数组语义一致。
+- **左值单次求值**：对于复合赋值（`+=`、`-=`、`*=`、`/=`、`%=`）和 `++`/`--`，先对左值调用一次 `address()` 计算地址（包括数组下标表达式），再对该地址依次执行 `load`、算术运算和 `store`。这样即使下标是复杂表达式，也不会被求值两次。
 
-- **持久对象的全局映射**：每个持久变量都生成为一个零初始化的 LLVM `GlobalVariable`。文件级变量保留原名；函数块内的 `static` 变量则按 `函数名.变量名.行.列` 命名，既天然支持内层作用域遮蔽外层同名变量，又让不同函数或不同语句块里的同名静态变量彼此独立。运行期经过块内 `static` 声明语句时**不生成任何写入指令**。
-- **局部栈槽与算术访存**：其余 C 语言操作按下表一一对应为未优化的 LLVM 指令：
+### 算术、比较与短路控制流
 
-| C 源程序构造 | 生成的 LLVM IR 指令与解释约定 |
-|---|---|
-| 自动局部变量与按值形参 | 在函数入口块统一用 `alloca i32` 建立独立局部槽；标量形参在入口处 `store` 入槽，局部变量的初始化 `store` 则留在原声明位置（循环回边再次经过声明时会重新写入覆盖旧值）。 |
-| 标量读取与赋值 | 对全局变量或本帧的 `alloca` 槽直接生成 `load`、`store`。复合赋值（`+=` 等）和前后缀 `++`、`--` 统一按“先求一次左值地址 → `load` 旧值 → 算术运算 → `store` 新值”生成。 |
-| 整数与布尔计算 | 整数类型写为 `i32`（解释为数学整数 $\mathbb{Z}$），布尔条件写为 `i1`。仅生成无标志的 `add`、`sub`、`mul`、`sdiv`、`srem`、`icmp` 与 `zext i1 ... to i32`（真为 `1`，假为 `0`；逻辑非 `!x` 编译为 `icmp eq x, 0` 后接 `zext`）。 |
-| 数组下标寻址 | 仅生成两种固定形态的 `getelementptr`：持久数组为 `gep @A, 0, i`，只读数组形参为 `gep %a, i`。具体执行与符号执行按整数下标逐元素精确寻址，抽象解释则取末尾下标操作数的区间查询[持久数组固定分区](arrays.md#transfer)。计算地址本身不触发元素读写，且禁止任何指针合流、存储或转传。 |
+- **算术与比较**：`+ - * / %` 分别降级为 `add`、`sub`、`mul`、`sdiv`、`srem`（均不带 `nsw`/`nuw`）；一元负号 `-e` 降级为 `sub i32 0, %e`；一元 `+e` 直接返回 `%e`。比较运算符在值上下文中先生成 `icmp <pred> i32`（结果 `i1`），再经 `zext i1 ... to i32` 转为 `0` 或 `1`；逻辑非 `!e` 在值上下文中降级为 `icmp eq i32 %e, 0` 后接 `zext`。
+- **条件上下文短路展开**：`if`、`while`、`for` 的条件不先求成 `0/1` 再判断，而是由 `condition()` 直接把 `!`、`&&`、`||` 展开成基本块跳转（必要时引入 `logic.rhs` 块）和直接的 `icmp` + 条件 `br i1`。这样既保证了 C 的短路求值语义，也让抽象解释的分支过滤器可以直接看到底层整数比较指令。
+- **值上下文短路展开**：出现在赋值或算术中的 `&&` / `||` 会创建 `logic.true`、`logic.false`、`logic.end` 三个基本块，在 `logic.end` 用一条 `phi i32 [ 1, %logic.true ], [ 0, %logic.false ]` 汇总结果。
 
-例如语句 `a[i] += input[-1];` 会先求一次下标 `i` 得到 `a[i]` 的地址，先 `load a[i]`、再求值并 `load input[-1]`，最后向同一个 `a[i]` 地址 `store` 求和结果；即使数组声明长度为 `1`，`input[-1]` 也会正常按输入数组在下标 `-1` 处的值参与计算。又如表达式 `2147483647 + 1` 在 IR 中原样保留为 `add i32 2147483647, 1`（绝不提前常量折叠，也不附带 `nsw`、`nuw` 或 `inbounds` 标志），在三个解释器中求值均精确得到数学整数 `2147483648`。
+### 循环结构与函数封口
 
-<a id="cfg"></a>
+- **循环基本块**：所有 `while` 和 `for` 统一生成 `loop.cond`（循环头）、`loop.body`（循环体）、`loop.step`（仅当 `for` 有更新子句时存在）和 `loop.end`（出口）。每构造一个循环，降级器就在 `Program.loops` 中记录 `(header, body, exit)` 三元组：抽象解释把 `header` 设为加宽点，符号执行与具体重放在进入 `body` 时累加迭代计数、进入 `exit` 时清零计数。
+- **跨函数语法可达性与封口**：函数体降级完成后，`reachable_ends()` 从各函数入口同时做语法可达性分析——遇到 `call` 时挂起该调用点后续指令，直到被调函数存在可达返回点时才恢复，从而避免无出口的互递归函数被误认为能正常返回。随后对每个末尾尚无终结指令的基本块：
+  - 若不在 `reachable_ends` 中（例如 `return` 或 `for (;;)` 之后的死块），补 `unreachable`；
+  - 若可达且为 `void` 函数，补 `ret void`；
+  - 若可达且为 `int` 函数，直接抛出 `INVALID_INPUT`（`int 函数可能未返回整数`）。
 
-## 控制流图构造与返回完整性检查
+## 3. 校验后的 17 指令契约
 
-函数内部与函数之间的控制流由 `br`、`ret` / `ret void`、直接 `call` 和 `unreachable` 构成（注：`llvmlite.ir` 中条件分支的操作数顺序为 `(condition, true_block, false_block)`，而底层 `llvmlite.binding` 顺序不同，三个解释器统一只读取前者）：
+[frontend/verify.py](../src/multitest/frontend/verify.py) 先把 IR 文本交给 `llvmlite.binding.parse_assembly(...).verify()` 通过 LLVM 原生类型与 SSA 校验，再逐条检查以下自定义契约（任一项不满足直接报 `INTERNAL_ERROR`）：
 
-- **短路逻辑控制流**：`&&` 与 `||` 一律拆解为条件分支基本块，只有左操作数无法决定结果时才跳转到右操作数所在块。当逻辑表达式本身需要产出整数值（如 `int b = x && y;`）时，在汇合块通过 `phi` 选择 `1` 或 `0`；当逻辑表达式直接作为 `if` / `while` / `for` 的条件时，比较指令直接连向目标真假分支块，便于抽象解释器在边上执行[条件区间压缩](abstract.md#filter)。
-- **循环结构元数据**：生成器为每个 `while` 和 `for` 循环记录 `(header, body, exit)` 三个关键基本块。`while` 中的 `continue` 跳回 `header`（`loop.cond`）；`for` 中的 `continue` 若存在第三子句则先跳往更新块 `loop.step` 再回到 `header`，省略更新子句时直达 `header`。恒真循环（如 `for (;;)` 和 `while (1)`）在 `header` 处只生成飞往 `body` 的无条件边，循环体内的 `break` 与 `return` 仍正常连向各自目标。
-- **结构上无正常返回的函数识别**：在封闭各函数末尾的开放基本块之前，`reachable_ends` 从每个函数的入口块出发做一轮跨函数可达性传播：遍历中遇到调用尚未证实可返回的函数时，先将该调用点挂起；只有当被调函数被证实存在结构上可达的 `ret`（或 `void` 函数的自然落底出口）时，才唤醒等待它的调用续点继续向后遍历。这样，没有递归基例的自递归或互递归死循环绝不会凭空产生虚假的正常返回路径。
-- **封闭函数末尾块**：对结构上可达的末尾开放块，若函数返回类型为 `void` 则补上 `ret void`，若返回类型为 `int` 则立即报 `INVALID_INPUT`（缺少返回值）；对结构上不可达的开放块（如 `while (1) {}` 之后的落底块）则用 `unreachable` 封闭。
+| 指令 | 契约要求 |
+| --- | --- |
+| `alloca` | 必须位于函数入口块，无操作数，类型为 `i32*`。 |
+| `getelementptr` | 不带 `inbounds`，末尾下标为 `i32`；基址只能是持久数组全局变量（3 操作数，中间为 `i32 0`）或 `solve` 的输入数组形参（2 操作数）。 |
+| `load` / `store` | 地址只能是 `alloca`、持久标量全局变量或合法的 `getelementptr`；`store` 禁止写入输入数组。 |
+| `add` / `sub` / `mul` | 无 `nsw`/`nuw` 标志，结果为 `i32`。 |
+| `sdiv` / `srem` | 无额外标志，结果为 `i32`，第二操作数必须为正 `i32` 常量。 |
+| `icmp` | 操作数为 `i32`，谓词限于 `eq`、`ne`、`slt`、`sle`、`sgt`、`sge`。 |
+| `zext` | 操作数为 `i1`，结果为 `i32`。 |
+| `phi` | 结果为 `i32`。 |
+| `br` | 无条件跳转或条件为 `i1` 的分支跳转。 |
+| `call` | 只能直接调用本模块内已定义的辅助函数，禁止调用 `solve`。 |
+| `ret` / `ret void` | 与函数返回类型一致（`i32` 或 `void`）。 |
+| `unreachable` | 必须不在 `reachable_ends(module)` 中（任何语法可达路径上都不应出现）。 |
 
-最后，[模块校验器](../src/multitest/frontend/verify.py)先调用 LLVM 原生的 `binding.parse_assembly(str(module)).verify()` 检验 SSA 支配关系与类型完整性，再逐条核查项目自身的契约：指令集白名单、禁止任何算术/GEP 标志位、全局变量全零初值、受限寻址形态、正字面量除数、不可达块确实不可达，以及**每一条指令都已经在 `Program.locations` 中登记了源码行列与文本片段**。
-
-由于三个解释器共用同一前端，前端若写错求值顺序会同时影响符号搜索与具体重放。为此，项目一方面通过 [test_frontend.py](../tests/test_frontend.py) 直接断言静态指令序列与 CFG 结构，另一方面通过 [test_differential.py](../tests/test_differential.py) 将四个核心样例及修复变体的执行结果与原生 C 编译器的参考返回值做端到端比对。
-
-<a id="ssa"></a>
-
-## SSA 值的生命周期与并行 `phi` 求值
-
-在生成的 IR 中，表达式中间结果采用静态单赋值（SSA）寄存器表示，而源程序中的可变标量与数组则始终通过显式内存读写（`load` / `store`）访问。为了保持实现简洁且便于跨引擎核对，三个解释器**均按静态 SSA 指令保留寄存器槽位，不做活跃变量分析或死槽删除**。在抽象解释中，同一函数上下文下的所有程序点共享固定的有限槽位集合，抽象状态用稀疏字典只记录受区间约束的槽位（未出现的槽位表示无约束 $\top_I = (-\infty, +\infty)$，整个程序点不可达则用 `None` 单独表示）。
-
-围绕 SSA 槽位的动态求值与静态合流，三个引擎严格遵守以下四条规则：
-
-1. **`phi` 节点的并行快照语义**：在合法 SSA 中，普通操作数由其定义块严格支配，而 [`phi` 节点的输入是在对应的前驱边上求值的](https://releases.llvm.org/14.0.0/docs/LangRef.html#phi-instruction)。因此，一个寄存器即便在目标块主体中不再被使用，仍可能作为回边 `phi` 的输入。进入带有多个 `phi` 的基本块时，解释器必须**先从前驱状态快照中一次性读出所有 `phi` 的输入值，再并行写入各目标槽位**（在抽象解释中，随后才与其他前驱贡献做合流 $\sqcup$）。若按顺序逐条覆盖，当循环回边用两个 `phi` 交换两个寄存器值时，后一条 `phi` 就会误读已被前一条改写的新值。
-2. **循环重复执行时的强覆盖**：同一条静态指令（如循环体内的 `%t = add ...`）在运行期会被多次动态执行。每次执行到该定义时，必须**用本次新算出的值直接覆盖 `%t`**，绝不能拿新区间与上一轮迭代留在 `%t` 里的旧区间求交（$\sqcap$）——状态合并（$\sqcup$）只发生在控制流汇合点。在过程间递归调用时，具体执行与符号执行为每次调用压入独立栈帧，抽象解释则只向被调上下文传递实参区间和持久变量状态，局部 SSA 槽互不串扰。
-3. **死读保留与反向过滤的依赖边界**：像 `int unused = g;` 这样的语句虽然结果寄存器 `unused` 此后不再被使用，生成的 `load @g` 仍会完整执行并计入违规读检测。与之相对，在分支边上做[反向条件压缩](abstract.md#filter)时，分析器只沿当前条件表达式在同一基本块直线段内实际依赖的定义链逆向回溯，绝不扫描无关的旧寄存器，也不会跨越中间已经发生过同地址 `store` 的旧 `load` 把过期约束强加给当前内存。
-4. **终止性保障**：保留已死 SSA 槽的代价是状态字典可能略大、工作列表比较次数略多。为此，抽象解释器对状态中所有受约束的局部槽与 SSA 槽统一施加相同的阈值加宽与变窄规则，防止无后续用途的旧寄存器在循环上无界增长；同时绝不按动态迭代次数新建抽象槽位，确保状态空间维度严格有限。
+此外，每条指令都必须在 `Program.locations` 中登记源码位置 `Location(line, column, text)`（基于 Clang 的 UTF-8 字节偏移截取源码文本，避免中文注释导致列号错位），用于后续精确报告违规读写的源码位置和原始代码片段。
